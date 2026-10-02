@@ -19,6 +19,14 @@
   "auto_after_run": true,
   "_comment_auto": "true にすると、定期実行・GUI実行のあとに新しい回答を自動で判定してレポートを作り直す（判定済みの回答は再判定しない）。",
 
+  "page_audit": {
+    "enabled": true,
+    "gsc_dir": "C:\\Users\\612316\\Box\\【個人】612316_中島　麻耶\\10_data",
+    "top_n": 10,
+    "max_age_days": 25
+  },
+  "_comment_page_audit": "ページの読み取り（試行。src/page_audit.py）。enabled が true なら、回答の読み取り判定のあとに、GSC 生成AI機能の各サイト上位 top_n ページを判定AIに読ませる。本文は max_age_days 日以内なら取り直さない。",
+
   "stability_min_runs": 3,
   "stability_threshold": 0.8,
   "_comment_stability": "同じ質問を stability_min_runs 回以上判定できたとき、最後のおすすめの1位の会社が threshold 以上の割合で同じなら『顔ぶれが固まっている』とみなす（0.8 = 5回中4回）。",

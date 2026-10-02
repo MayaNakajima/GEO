@@ -197,6 +197,18 @@ def execute_timing(plan: dict, dry_run: bool = False,
         except Exception as e:
             print(f"[engine] 回答の読み取り判定エラー: {e}")
 
+        # ---- ページの読み取り（試行。judge.json の page_audit.enabled が true のときだけ。非致命的） ---- #
+        try:
+            import answer_judge
+            import page_audit
+            jcfg = answer_judge.load_cfg()
+            if page_audit.pa_cfg(jcfg)["enabled"]:
+                progress_cb({"phase": "page_audit", "timing_id": timing_id})
+                page_audit.run(cfg=jcfg)
+                print("[engine] ページの読み取り: data/page_audit_report.html")
+        except Exception as e:
+            print(f"[engine] ページの読み取りエラー: {e}")
+
     # ---- Teams 通知（Webhook 設定時のみ） ---- #
     try:
         reporter.notify_teams(_teams_payload(timing_report, run_results_list))

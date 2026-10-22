@@ -21,7 +21,7 @@
 
   "page_audit": {
     "enabled": true,
-    "gsc_dir": "C:\\Users\\612316\\Box\\【個人】612316_中島　麻耶\\10_data",
+    "gsc_dir": "C:\\Users\\612316\\Box\\事業推進Div□\\DX推進課\\生成AI\\00_data",
     "top_n": 10,
     "max_age_days": 25
   },

@@ -119,6 +119,16 @@ class DictionaryExtractor:
             for kw in kws:
                 self._attr_words.add(kw.lower())
         self._attr_words |= {k.lower() for k in self.attributes.keys()}
+        # グループ会社名（当社としては数えず、別枠で数える。competitors.json の group_mention）
+        gm = competitors_cfg.get("group_mention") or {}
+        self.group_label = gm.get("label", "")
+        self.group_aliases = [a for a in gm.get("aliases", []) if a]
+
+    def group_mention_span(self, text: str):
+        """本文中で最初にグループ会社名が出た位置 (start, end)。無ければ None。"""
+        hits = [(i, i + len(a)) for a in self.group_aliases
+                for i in [text.find(a)] if i >= 0]
+        return min(hits) if hits else None
 
     def competitors(self, text: str) -> list:
         """本文に登場する既知競合（canonical名）を返す。"""
@@ -188,9 +198,12 @@ def build_insight_report(rows: list, extractor: DictionaryExtractor,
     nd_rows = [r for r in rows if not r["mention_detected"]]
 
     # ---- (1) 弱いセルランキング（ドメイン×タイプ） ---- #
-    cells = defaultdict(lambda: {"total": 0, "detected": 0,
+    cells = defaultdict(lambda: {"total": 0, "detected": 0, "group": 0,
                                  "fail_models": Counter(),
                                  "questions": set(), "nd_answers": []})
+    # グループ会社名（オンワード樫山）での言及：出なかった回答のうち、グループ名が出たもの。
+    # 当社の出現としては数えない（別枠）。
+    group_mentions = []
     for r in rows:
         c = cells[_cell_key(r)]
         c["total"] += 1
@@ -199,8 +212,21 @@ def build_insight_report(rows: list, extractor: DictionaryExtractor,
         else:
             c["fail_models"][r.get("model_name", "")] += 1
             c["questions"].add(r.get("question", "")[:60])
-            if r.get("answer"):
-                c["nd_answers"].append(r["answer"])
+            ans = r.get("answer") or ""
+            if ans:
+                c["nd_answers"].append(ans)
+            span = extractor.group_mention_span(ans) if ans else None
+            if span:
+                c["group"] += 1
+                s, e = span
+                group_mentions.append({
+                    "question_id": r.get("question_id", ""),
+                    "domain": r.get("domain_label", ""),
+                    "type": r.get("type_label", ""),
+                    "model": r.get("model_name", ""),
+                    "question": r.get("question", ""),
+                    "snippet": re.sub(r"\s+", " ", ans[max(0, s - 60):e + 60]).strip(),
+                })
 
     cell_list = []
     for (dom, typ), c in cells.items():
@@ -209,6 +235,7 @@ def build_insight_report(rows: list, extractor: DictionaryExtractor,
             "total": c["total"], "detected": c["detected"],
             "rate": _rate(c["detected"], c["total"]),
             "miss": c["total"] - c["detected"],
+            "group_mention": c["group"],
             "fail_models": c["fail_models"].most_common(),
             "sample_questions": sorted(c["questions"])[:3],
             "_nd_answers": c["nd_answers"],
@@ -247,8 +274,14 @@ def build_insight_report(rows: list, extractor: DictionaryExtractor,
         "unknown_entities": [u for u in unknown_counter.most_common(20) if u[1] >= 2],
     }
 
-    # ---- (3) 改善アクション案（弱いセル × 観点） ---- #
-    actions = _build_actions(weak_cells, extractor, extraction)
+    # ---- (3) 改善アクション案（セル × 観点） ---- #
+    # 弱いセルの上位だけに絞ると、質問数の少ない事業（例: 学生服）が丸ごと抜けるため、
+    # 出現率50%未満のセルはすべて案にする（並びは弱い順のまま。上位は従来と同じ）。
+    actions = _build_actions(cell_list, extractor, extraction)
+
+    # グループ名での言及を事業ごとに集計（別枠表示用）
+    gm_by_dom = Counter(g["domain"] for g in group_mentions)
+    nd_by_dom = Counter(r.get("domain_label", "") for r in nd_rows)
 
     return {
         "generated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
@@ -258,11 +291,20 @@ def build_insight_report(rows: list, extractor: DictionaryExtractor,
             "detected": len(detected_rows),
             "overall_rate": _rate(len(detected_rows), total_rows),
             "nd_count": len(nd_rows),
+            "group_mention_label": extractor.group_label,
+            "group_mention_count": len(group_mentions),
         },
         "weak_cells": [{k: v for k, v in c.items() if k != "_nd_answers"}
                        for c in weak_cells],
         "extraction": extraction,
         "actions": actions,
+        "group_mentions": {
+            "label": extractor.group_label,
+            "note": "当社が出なかった回答のうち、グループ会社名が出たもの。当社の出現としては数えない（別枠）。",
+            "by_domain": [{"domain": d, "count": n, "nd_count": nd_by_dom[d]}
+                          for d, n in gm_by_dom.most_common()],
+            "items": group_mentions,
+        },
     }
 
 
@@ -280,7 +322,6 @@ _TYPE_PLAYBOOK = {
 def _build_actions(weak_cells: list, extractor: DictionaryExtractor,
                    extraction: dict) -> list:
     top_attrs = [a for a, _ in extraction["attributes"][:5]]
-    top_comps = [c for c, _ in extraction["competitors"][:5]]
     actions = []
     for c in weak_cells:
         if c["rate"] >= 50:  # 十分出ているセルは施策対象外
@@ -288,11 +329,16 @@ def _build_actions(weak_cells: list, extractor: DictionaryExtractor,
         # このセルの非出現回答に固有の観点
         joined = "\n".join(c["_nd_answers"]) if c.get("_nd_answers") else ""
         cell_attrs = extractor.attributes_in(joined) if joined else []
-        cell_comps = extractor.competitors(joined) if joined else []
+        # 競合は「その競合が出た回答の数」が多い順（同数は名前順）
+        comp_n = Counter(comp for ans in c.get("_nd_answers", [])
+                         for comp in extractor.competitors(ans))
+        cell_comps = [comp for comp, _ in
+                      sorted(comp_n.items(), key=lambda kv: (-kv[1], kv[0]))]
         playbook = _TYPE_PLAYBOOK.get(c["type"],
                                       "対象意図に直接答える専用ページを用意する。")
         focus_attrs = cell_attrs[:4] or top_attrs[:4]
-        focus_comps = cell_comps[:4] or top_comps[:4]
+        # 競合はそのセルの回答に実際に出た社名だけ（出ていなければ空。全体の上位で埋めない）
+        focus_comps = cell_comps[:4]
         actions.append({
             "domain": c["domain"], "type": c["type"],
             "rate": c["rate"], "miss": c["miss"], "total": c["total"],
@@ -300,7 +346,9 @@ def _build_actions(weak_cells: list, extractor: DictionaryExtractor,
             "playbook": playbook,
             "cover_attributes": focus_attrs,
             "beating_competitors": focus_comps,
-            "text": (f"【{c['domain']}／{c['type']}】出現率{c['rate']}%"
+            "competitor_counts": [[comp, comp_n[comp]] for comp in focus_comps if comp in comp_n],
+            "group_mention": c.get("group_mention", 0),
+            "text":(f"【{c['domain']}／{c['type']}】出現率{c['rate']}%"
                      f"（{c['miss']}/{c['total']}件で非出現）。"
                      f"{playbook}"
                      + (f" 回答で重視されている観点＝{('・'.join(focus_attrs))}を、"
@@ -372,7 +420,12 @@ def render_html(report: dict, out_path: Path) -> Path:
     for a in report["actions"]:
         badge = {"高": "p-high", "中": "p-mid", "低": "p-low"}[a["priority"]]
         attrs = "、".join(a["cover_attributes"]) or "－"
-        comps = "、".join(a["beating_competitors"]) or "－"
+        cnt = dict(a.get("competitor_counts", []))
+        comps = "、".join(f"{c}（{cnt[c]}件）" if c in cnt else c
+                         for c in a["beating_competitors"]) or "－"
+        gm = a.get("group_mention", 0)
+        gm_html = (f"　｜　{escape(s.get('group_mention_label') or 'グループ名')}で言及：<b>{gm}件</b>"
+                   if gm else "")
         act_rows.append(
             f"<div class='action'><div class='act-head'>"
             f"<span class='pri {badge}'>{a['priority']}</span>"
@@ -380,7 +433,24 @@ def render_html(report: dict, out_path: Path) -> Path:
             f"<span class='muted'>　出現率 {a['rate']}%（非出現 {a['miss']}/{a['total']}）</span></div>"
             f"<div class='act-body'>{escape(a['playbook'])}</div>"
             f"<div class='act-meta'>▸ 記載すべき観点：<b>{escape(attrs)}</b>"
-            f"　｜　想起されている競合：<b>{escape(comps)}</b></div></div>")
+            f"　｜　想起されている競合：<b>{escape(comps)}</b>{gm_html}</div></div>")
+
+    # グループ会社名での言及（別枠）
+    gmr = report.get("group_mentions") or {}
+    gm_label = escape(gmr.get("label") or "グループ会社名")
+    gm_dom_rows = "".join(
+        f"<tr><td>{escape(d['domain'])}</td><td class='num'>{d['count']}/{d['nd_count']}</td></tr>"
+        for d in gmr.get("by_domain", []))
+    gm_item_rows = "".join(
+        f"<tr><td class='small'>{escape(g['question_id'])}<br>{escape(g['domain'])}／{escape(g['type'])}</td>"
+        f"<td class='small'>{escape(g['question'])}</td>"
+        f"<td class='small'>…{escape(g['snippet'])}…</td></tr>"
+        for g in gmr.get("items", []))
+    gm_section = (
+        f"<div class='card'><table><tr><th>事業ドメイン</th><th>言及／非出現</th></tr>{gm_dom_rows}</table></div>"
+        f"<div class='card' style='margin-top:16px'><table><tr><th>設問</th><th>質問</th><th>回答の該当箇所</th></tr>"
+        f"{gm_item_rows}</table></div>"
+        if gmr.get("items") else f'<p class="muted">{gm_label}での言及はありません。</p>')
 
     unknown = ex.get("unknown_entities", [])
     unknown_html = (bars(unknown) if unknown else
@@ -434,6 +504,7 @@ td.small{{font-size:12px;color:#374151}}
 <div class="kpi"><div class="v">{s['detected']}/{s['total']}</div><div class="l">出現 / 総回答</div></div>
 <div class="kpi"><div class="v">{s['nd_count']}</div><div class="l">非出現回答（分析対象）</div></div>
 <div class="kpi"><div class="v">{len(report['actions'])}</div><div class="l">改善アクション</div></div>
+<div class="kpi"><div class="v">{s.get('group_mention_count', 0)}</div><div class="l">{gm_label}で言及（別枠）</div></div>
 </div>
 
 <h2>① 弱いセルランキング（事業ドメイン × 質問タイプ）</h2>
@@ -458,6 +529,11 @@ td.small{{font-size:12px;color:#374151}}
 <div class="card">
 {''.join(act_rows) if act_rows else '<p class="muted">出現率50%未満のセルはありません。</p>'}
 </div>
+
+<h2>④ グループ会社名（{gm_label}）での言及（別枠）</h2>
+<div class="note" style="margin:0 0 10px">当社が出なかった回答のうち、{gm_label}の名前が出たものです。
+当社の出現としては数えていません（出現率には含まない）。当社の事業がグループ会社の事業として語られている可能性があるため、別に示します。</div>
+{gm_section}
 
 <div class="note">※ 競合・観点は方式a（辞書）による自動抽出のため、取りこぼし・誤検出があり得ます。
 最終判断は非出現回答の原文確認と併用してください。</div>
